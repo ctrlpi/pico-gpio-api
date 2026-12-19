@@ -18,6 +18,7 @@ fi
 for name in app upgrader; do
   echo "Building $name.mpy..."
   # -s: embed just "$name.py" as the source name, not this machine's absolute path.
-  "$VENV_DIR/bin/mpy-cross" -s "$name.py" -o "$DIR/$name.mpy.tmp" "$DIR/$name.py"
+  # -O3: no line numbers in the bytecode (about 2 KB less; a traceback then has no line numbers).
+  "$VENV_DIR/bin/mpy-cross" -O3 -s "$name.py" -o "$DIR/$name.mpy.tmp" "$DIR/$name.py"
   mv "$DIR/$name.mpy.tmp" "$DIR/$name.mpy"
 done

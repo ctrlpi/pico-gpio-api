@@ -659,7 +659,7 @@ class TestPicoGpioApi(unittest.TestCase):
         """An output's script runs when its value really changes: both ways with the value as the argument, or only on / off with none"""
         marker, script = "test_ci_pin.log", "test_ci_pin.py"
         src = ("def read(*args):\n"
-               "    with open('scripts/" + marker + "', 'a') as f:\n"
+               "    with open('" + marker + "', 'a') as f:\n"
                "        f.write(str(len(args)) + ' ' + ' '.join(args) + '\\n')\n")
         write = lambda v: self.assertEqual(self.post("/gpio/write/17", headers=self.headers, json={"value": v}).status_code, 200)
         reset = lambda: self.assertEqual(self._script("write", marker, {"content": ""}).status_code, 200)
@@ -1047,6 +1047,291 @@ class TestUpgrade(unittest.TestCase):
         self.assertFalse(self.exists("upgrade-result.json"))
 
 
+
+class TestMaxWrites(unittest.TestCase):
+    """A pin's max limits only a write of 1: a write of 0 is never reverted by it."""
+    GPIO = "15"
+
+    @classmethod
+    def setUpClass(cls):
+        repo_dir = os.path.dirname(os.path.abspath(__file__))
+        sys.path[:0] = [os.path.join(repo_dir, "test_mocks"), repo_dir]
+        with open(os.path.join(repo_dir, "app.py")) as f:
+            src = f.read().replace("\nmain()\n", "\n")
+        cls.app = {"__name__": "app_under_test"}
+        exec(compile(src, "app.py", "exec"), cls.app)
+
+    def setUp(self):
+        self.board = tempfile.mkdtemp(prefix="max_writes_")
+        self.addCleanup(shutil.rmtree, self.board, True)
+        cwd = os.getcwd()
+        os.chdir(self.board)
+        self.addCleanup(os.chdir, cwd)
+        with open("config.json", "w") as f:
+            json.dump({"api_key": "k", "name": "t"}, f)
+        m = self.manager = self.app["GPIOManager"]()
+        m.pin_configs[self.GPIO] = {"type": "output", "max": 0.3}
+        self.pin = m.pins[self.GPIO] = self.app["machine"].Pin(int(self.GPIO), self.app["machine"].Pin.OUT)
+
+    def test_max_limits_a_write_of_1(self):
+        self.assertEqual(self.manager.write_pin(self.GPIO, 1).get("duration"), 0.3)
+        self.assertEqual(len(self.manager._pending_reverts), 1)
+
+    def test_max_limits_a_reversed_write_of_1(self):
+        self.manager.pin_configs[self.GPIO]["reversed"] = True
+        self.assertEqual(self.manager.write_pin(self.GPIO, 1).get("duration"), 0.3)
+
+    def test_a_second_pulse_keeps_the_first_pulses_restore_level(self):
+        # Two quick pulses (a double tap, a bridge retry): the revert puts back the level from
+        # before the first, not the "on" the second one found.
+        self.pin.value(0)
+        self.manager.write_pin(self.GPIO, 1)
+        self.manager.write_pin(self.GPIO, 1, 0.3)
+        self.assertEqual(len(self.manager._pending_reverts), 1)
+        self.assertEqual(self.manager._pending_reverts[0][3], 0)
+
+    def test_max_never_limits_a_write_of_0(self):
+        self.pin.value(1)
+        self.assertNotIn("duration", self.manager.write_pin(self.GPIO, 0))
+        self.assertEqual(self.manager._pending_reverts, [])
+
+    def test_off_while_max_runs_stays_off(self):
+        self.manager.write_pin(self.GPIO, 1)
+        self.manager.write_pin(self.GPIO, 0)
+        self.assertEqual(self.manager._pending_reverts, [])
+
+    def test_an_explicit_duration_on_a_write_of_0_still_reverts(self):
+        self.pin.value(1)
+        self.assertEqual(self.manager.write_pin(self.GPIO, 0, 1).get("duration"), 1)
+        self.assertEqual(len(self.manager._pending_reverts), 1)
+
+
+class TestSchedule(unittest.TestCase):
+    """scripts/schedule.txt: parsing, the next run on the clock, the main-loop tick, the write check."""
+    DAY = 1767225600   # 2026-01-01 00:00 UTC
+
+    @classmethod
+    def setUpClass(cls):
+        repo_dir = os.path.dirname(os.path.abspath(__file__))
+        sys.path[:0] = [os.path.join(repo_dir, "test_mocks"), repo_dir]
+        with open(os.path.join(repo_dir, "app.py")) as f:
+            src = f.read().replace("\nmain()\n", "\n")
+        cls.app = {"__name__": "app_under_test"}
+        exec(compile(src, "app.py", "exec"), cls.app)
+
+    def setUp(self):
+        self.board = tempfile.mkdtemp(prefix="schedule_")
+        self.addCleanup(shutil.rmtree, self.board, True)
+        cwd = os.getcwd()
+        os.chdir(self.board)
+        self.addCleanup(os.chdir, cwd)
+        with open("config.json", "w") as f:
+            json.dump({"api_key": "k", "name": "t"}, f)
+        ut = self.app["utime"]
+        self.now, self.year = 0, 2000
+        for name, fake in (("time", lambda: self.now),
+                           ("localtime", lambda *a: (self.year, 1, 1, 0, 0, 0, 0, 1))):
+            self.addCleanup(setattr, ut, name, getattr(ut, name))
+            setattr(ut, name, fake)
+        self.m = self.app["GPIOManager"]()
+        self.runs = []
+
+    def logs(self):
+        return [line[20:] for line in self.m.get_logs()]   # without the time
+
+    def load(self, text):
+        os.makedirs("scripts", exist_ok=True)
+        with open("scripts/schedule.txt", "w") as f:
+            f.write(text)
+        self.m.load_schedule()
+        self.m._run_job = lambda job: self.runs.append(job[1])
+
+    def tick(self, now=None, year=None):
+        if now is not None: self.now = now - self.app["_EPOCH"]
+        if year is not None: self.year = year
+        self.m.process_schedule()
+
+    def test_parse(self):
+        jobs, tz, errors = self.app["_parse_schedule"](
+            "tz +02:00\n# a comment\n\n5 a.py\n30s b.py fast  # every 30 s\n2h c.py\n1d d.py\n07:30 e.py on\n")
+        self.assertEqual(errors, [])
+        self.assertEqual(tz, 7200)
+        self.assertEqual(jobs, [(("every", 300), "a.py", []), (("every", 30), "b.py", ["fast"]),
+                                (("every", 7200), "c.py", []), (("every", 86400), "d.py", []),
+                                (("at", 27000), "e.py", ["on"])])
+
+    def test_parse_errors(self):
+        parse = self.app["_parse_schedule"]
+        for text, err in (("5", "line 1: a script name is missing"),
+                          ("5x a.py", "line 1: 5x is not a number with s, m, h or d, or HH:MM"),
+                          ("9s a.py", "line 1: the shortest interval is 10s"),
+                          ("24:00 a.py", "line 1: 24:00 is not a time of day"),
+                          ("5 .a.py", "line 1: .a.py is not a script name"),
+                          ("5 a.py b-c", "line 1: script args must be letters and digits only"),
+                          ("tz 2", "line 1: tz must be like +02:00"),
+                          ("tz +1\ntz +2", "line 2: a second tz line")):
+            self.assertEqual(parse(text)[2][:1], [err], text)
+        self.assertEqual(parse("\n".join(["5 a.py"] * 21))[2], ["line 21: over 20 jobs"])
+
+    def test_next_run_on_the_clock(self):
+        nx, D = self.app["_schedule_next"], self.DAY
+        self.assertEqual(nx(("every", 300), D + 301, 0), D + 600)
+        self.assertEqual(nx(("every", 420), D + 86200, 0), D + 86400)   # 7m: midnight, not 00:02
+        self.assertEqual(nx(("every", 172800), D + 10, 0), D + 172800)  # 2d: every other day from 1970
+        self.assertEqual(nx(("at", 27000), D, 7200), D + 27000 - 7200)   # 07:30 at +02:00 is 05:30 UTC
+
+    def test_runs_on_the_clock(self):
+        self.load("5 a.py\n")
+        for t in (1, 299, 300, 301, 599, 600):
+            self.tick(now=self.DAY + t, year=2026)
+        self.assertEqual(self.runs, ["a.py", "a.py"])
+
+    def test_every_n_from_start_until_the_clock_is_set(self):
+        self.load("10s a.py\n07:30 b.py\n")   # time() counts from start until NTP sets the clock
+        for t in (0, 9, 10, 15, 20):
+            self.tick(now=1000 + t)
+        self.assertEqual(self.runs, ["a.py", "a.py"])
+        self.assertIn("[Schedule] b.py waits for the clock to be set", self.logs())
+        for t in (5, 9, 10):   # the clock is set: next at :10, on the clock
+            self.tick(now=self.DAY + t, year=2026)
+        self.assertEqual(self.runs, ["a.py", "a.py", "a.py"])
+
+    def test_one_due_job_per_pass(self):
+        self.load("5 a.py\n5 b.py\n")
+        self.tick(now=self.DAY + 1, year=2026)
+        self.tick(now=self.DAY + 300)
+        self.assertEqual(self.runs, ["a.py"])
+        self.tick()
+        self.assertEqual(self.runs, ["a.py", "b.py"])
+
+    def test_the_clock_going_back_lines_jobs_up_again(self):
+        self.load("5 a.py\n")
+        self.tick(now=self.DAY + 1000, year=2026)
+        self.tick(now=self.DAY + 10)    # back 990 s: next at :300, not at 1200
+        self.tick(now=self.DAY + 300)
+        self.assertEqual(self.runs, ["a.py"])
+
+    def test_write_refuses_a_bad_schedule(self):
+        with self.assertRaises(self.app["ScriptError"]) as c:
+            self.m.write_script("schedule.txt", {"content": "5 a.py\n5x b.py\n"})
+        self.assertEqual((c.exception.status, str(c.exception)), (400, "line 2: 5x is not a number with s, m, h or d, or HH:MM"))
+        self.assertFalse(os.path.exists("scripts/schedule.txt"))
+
+    def test_write_and_remove_reload_the_schedule(self):
+        self.m.write_script("schedule.txt", {"content": "1h a.py\n"})
+        self.assertEqual([j[1] for j in self.m._sched], ["a.py"])
+        self.m.write_script("schedule.txt", {"remove": True})
+        self.assertEqual(self.m._sched, [])
+
+    def test_a_bad_line_at_start_is_skipped(self):
+        self.load("5 a.py\n5x b.py\n")
+        self.assertEqual([j[1] for j in self.m._sched], ["a.py"])
+        self.assertIn("[Schedule] skipped line 2: 5x is not a number with s, m, h or d, or HH:MM", self.logs())
+
+    def test_a_run_logs_its_output(self):
+        os.makedirs("scripts", exist_ok=True)
+        for name, body in (("t.py", "def read(*a):\n    return 23.5\n"), ("q.py", "def read(*a):\n    return None\n")):
+            with open("scripts/" + name, "w") as f:
+                f.write(body)
+            self.m._run_job([("every", 60), name, [], 0, False])
+        logs = self.logs()
+        self.assertIn("[Schedule] t.py → 23.5", logs)
+        self.assertIn("[Schedule] q.py ran", logs)
+
+    def test_a_script_that_reset_the_board_today_is_skipped(self):
+        self.m._sched_skip, self.m._sched_skip_day = "t.py", self.app["_today"]()
+        self.m._run_job([("every", 60), "t.py", [], 0, False])
+        self.assertIn("[Schedule] t.py skipped: it reset the board today", self.logs())
+
+
+class TestWebhookValue(unittest.TestCase):
+    """A watched pin's webhook carries the value read when it changed, an older event's retry never
+    follows a newer one, and an edge dropped by the debounce sends one more event with the final value."""
+
+    @classmethod
+    def setUpClass(cls):
+        repo_dir = os.path.dirname(os.path.abspath(__file__))
+        sys.path[:0] = [os.path.join(repo_dir, "test_mocks"), repo_dir]
+        with open(os.path.join(repo_dir, "app.py")) as f:
+            src = f.read().replace("\nmain()\n", "\n")
+        cls.app = {"__name__": "app_under_test"}
+        exec(compile(src, "app.py", "exec"), cls.app)
+
+    def setUp(self):
+        self.board = tempfile.mkdtemp(prefix="webhook_value_")
+        self.addCleanup(shutil.rmtree, self.board, True)
+        cwd = os.getcwd()
+        os.chdir(self.board)
+        self.addCleanup(os.chdir, cwd)
+        with open("config.json", "w") as f:
+            json.dump({"api_key": "k", "name": "t", "notifications": {"webhook": "http://hook/test"}}, f)
+        m = self.manager = self.app["GPIOManager"]()
+        m.pin_configs["15"] = {"type": "input", "watched": True}
+        self.pin = m.pins["15"] = self.app["machine"].Pin(int("15"))
+        m.watches["15"] = True
+        self.sent, self.fail = [], False
+        test = self
+
+        class Sender:
+            def send(self, url, payload, key):
+                if test.fail:
+                    raise OSError("down")
+                test.sent.append(dict(payload))
+        m._webhook_sender = Sender()
+
+    def pin_events(self):
+        return [e for e in self.manager._webhook_queue if e[0] == "15"]
+
+    def test_value_is_the_one_read_when_the_pin_changed(self):
+        self.pin.value(1)
+        self.manager._trigger_webhook("15")
+        self.pin.value(0)                      # changed again before the loop sends it
+        self.manager.process_webhooks()
+        self.assertEqual(self.sent[-1]["value"], 1)
+
+    def test_retry_of_an_older_event_is_dropped(self):
+        self.pin.value(1)
+        self.manager._trigger_webhook("15")
+        self.fail = True
+        self.manager.process_webhooks()        # fails: a retry is queued for later
+        self.assertEqual([e[1] for e in self.pin_events()], [1])
+        self.pin.value(0)
+        self.manager._trigger_webhook("15")       # the newer event replaces that retry
+        self.assertEqual([(e[1], e[5]) for e in self.pin_events()], [(0, 0)])
+        self.manager.process_webhooks()        # fails too, and is retried with its own value
+        self.assertEqual([(e[1], e[5]) for e in self.pin_events()], [(1, 0)])
+
+    def test_failed_event_is_not_retried_after_a_newer_one(self):
+        m = self.manager
+        self.pin.value(1)
+        m._trigger_webhook("15")
+        self.pin.value(0)
+        m._trigger_webhook("15")                  # both wait, oldest first
+        self.fail = True
+        m.process_webhooks()                   # the older one fails while the newer one waits
+        self.assertEqual([(e[1], e[5]) for e in self.pin_events()], [(0, 0)])
+
+    def test_dropped_edge_sends_the_final_value(self):
+        m = self.manager
+        self.pin.value(1)
+        m._on_watch_trigger("15")                 # sent: value 1
+        self.pin.value(0)
+        m._on_watch_trigger("15")                 # inside the debounce window: dropped
+        self.assertEqual([e[5] for e in self.pin_events()], [1])
+        m._script_recheck["15"] = self.app["utime"].ticks_add(self.app["utime"].ticks_ms(), -1)
+        m.process_scripts()                    # the window is over: the pin reads 0
+        self.assertEqual([e[5] for e in self.pin_events()], [1, 0])
+
+    def test_no_extra_event_when_the_value_came_back(self):
+        m = self.manager
+        self.pin.value(1)
+        m._on_watch_trigger("15")
+        m._on_watch_trigger("15")                 # dropped, but the pin still reads 1
+        m._script_recheck["15"] = self.app["utime"].ticks_add(self.app["utime"].ticks_ms(), -1)
+        m.process_scripts()
+        self.assertEqual([e[5] for e in self.pin_events()], [1])
+
+
 class TestAgentBlockCache(unittest.TestCase):
     """The agent block reads mac and SSID once, and sets config_updated on each config write."""
 
@@ -1059,6 +1344,12 @@ class TestAgentBlockCache(unittest.TestCase):
             src = f.read().replace("\nmain()\n", "\n")
         cls.app = {"__name__": "app_under_test"}
         exec(compile(src, "app.py", "exec"), cls.app)
+
+    def test_ram_and_flash_follow_serial(self):
+        """ram and flash (0.9.70+) are the chip's sizes, after serial in the agent block"""
+        info = self.manager._agent_info()
+        self.assertEqual(list(info)[:6], ["platform", "os", "host", "serial", "ram", "flash"])
+        self.assertIn(info["ram"], ("264KB", "520KB"))
 
     def setUp(self):
         self.board = tempfile.mkdtemp(prefix="agent_block_")
@@ -1238,6 +1529,50 @@ class TestPinScripts(unittest.TestCase):
         self.manager.write_pin("20", 1)
         self.assertEqual(q, [("20", "relay.py", [])])
 
+    def test_a_reconfigured_output_keeps_its_level(self):
+        # Read from the pin, so it holds even when the level was never saved (an init, no write since)
+        for gpio, rev in ((16, False), (17, True)):
+            self.cfg(gpio, type="output", reversed=rev, init=1)
+            self.manager.status.pop(str(gpio), None)
+            self.cfg(gpio, watched=True, init=None)
+            self.assertEqual(self.manager.get_pin_info(str(gpio))["value"], 1, (gpio, rev))
+
+    def test_a_config_load_keeps_each_output_level(self):
+        self.cfg(16, type="output", script="on:relay.py")
+        self.cfg(17, type="output", reversed=True)
+        self.manager.write_pin("16", 1)
+        self.manager.write_pin("17", 1)
+        self.manager._script_queue.clear()
+        self.manager.load_config(self.manager.get_config())
+        self.assertEqual(self.manager.get_pin_info("16")["value"], 1)
+        self.assertEqual(self.manager.get_pin_info("17")["value"], 1)
+        self.assertEqual(self.manager._script_queue, [])   # keeping the level runs no "on" script
+
+    def test_a_plain_restart_starts_outputs_as_a_boot_does(self):
+        # /restart reloads in place: an output with no init comes back at logical 0, as on a Pi,
+        # and one with init "last" comes back at its saved level
+        self.cfg(16, type="output", reversed=True)
+        self.cfg(17, type="output", init="last")
+        self.manager.write_pin("16", 1)
+        self.manager.write_pin("17", 1)
+        self.manager._flush_all()
+        self.manager._reload()
+        self.assertEqual(self.manager.get_pin_info("16")["value"], 0)
+        self.assertEqual(self.manager.pins["16"].value(), 1)   # reversed: line high, relay off
+        self.assertEqual(self.manager.get_pin_info("17")["value"], 1)
+
+    def test_a_pin_that_becomes_an_output_starts_at_0(self):
+        self.cfg(16, type="input", pullup="up")
+        self.cfg(16, type="output")
+        self.assertEqual(self.manager.get_pin_info("16")["value"], 0)
+
+    def test_a_reversed_output_with_no_init_starts_off(self):
+        # Claimed at logical 0 (a high line), so an active-low relay stays off and its "on" script never runs
+        self.cfg(16, type="output", reversed=True, script="on:relay.py")
+        self.assertEqual(self.manager.get_pin_info("16")["value"], 0)
+        self.assertEqual(self.manager.pins["16"].value(), 1)
+        self.assertEqual(self.manager._script_queue, [])
+
     def test_input_edge_queues_the_script_without_a_watch(self):
         self.cfg(21, type="input", script="relay.py")
         self.assertFalse(self.manager.watches.get("21"))
@@ -1312,6 +1647,61 @@ class TestPinScripts(unittest.TestCase):
         self.assertNotIn("script", self.cfg(17, script=""))
         self.assertEqual(self.cfg(17, script=7)["script"], "7")
         self.assertNotIn("script", self.cfg(17, type="gnd"))
+
+    # --- script_timeout (0.9.70+): a timer resets the board past the limit, and a script that
+    # did so today skips its boot runs ---
+    def test_script_timeout_setting_defaults_and_clamps(self):
+        st = lambda: self.manager.get_config()["settings"]["script_timeout"]
+        self.assertEqual(st(), 20)
+        for sent, kept in ((900, 600), (-5, 0), (0, 0), (45, 45)):
+            self.manager.update_config({"script_timeout": sent})
+            self.assertEqual(st(), kept)
+        self.manager.update_config({"settings": {"script_timeout": 30}})
+        self.assertEqual(st(), 30)
+
+    def test_timer_notes_the_script_and_resets(self):
+        timers = []
+        real = self.app["machine"].Timer
+        class Spy(real):
+            def init(s, period=1000, mode=None, callback=None):
+                timers.append([period, callback, False])
+            def deinit(s):
+                timers[-1][2] = True
+        self.app["machine"].Timer = Spy
+        self.addCleanup(setattr, self.app["machine"], "Timer", real)
+        os.mkdir("scripts")
+        with open("scripts/slow.py", "w") as f:
+            f.write("result = 'ok'\n")
+        self.manager.update_config({"script_timeout": 7})          # not yet on flash (written every 2 s)
+        self.assertEqual(self.manager.run_script("slow.py", {})["output"], "ok")
+        self.assertEqual(timers[0][0], 7000)
+        self.assertTrue(timers[0][2])                               # stopped once the script ended
+        with self.assertRaises(SystemExit):                         # the mock machine.reset()
+            timers[0][1](None)
+        with open("script-timeout.json") as f:
+            self.assertEqual(json.load(f), {"script": "slow.py", "date": self.app["_today"]()})
+        with open("config.json") as f:                              # saved before the reset
+            self.assertEqual(json.load(f)["settings"]["script_timeout"], 7)
+        self.manager.update_config({"script_timeout": 0})
+        self.manager.run_script("slow.py", {})
+        self.assertEqual(len(timers), 1)                            # 0: no timer, no limit
+
+    def test_boot_skips_a_script_that_timed_out_today(self):
+        with open("config.json", "w") as f:
+            json.dump({"api_key": "k", "gpios": {"18": {"type": "output", "init": 1, "script": "on:relay.py"}}}, f)
+        with open("script-timeout.json", "w") as f:
+            json.dump({"script": "relay.py", "date": self.app["_today"]()}, f)
+        m = self.app["GPIOManager"]()
+        self.assertEqual(m._script_queue, [])
+        self.assertTrue(os.path.exists("script-timeout.json"))
+        m.write_pin("18", 0)
+        m.write_pin("18", 1)                                        # after boot it runs again
+        self.assertEqual(m._script_queue, [("18", "relay.py", [])])
+        with open("script-timeout.json", "w") as f:
+            json.dump({"script": "relay.py", "date": "2000-01-01"}, f)
+        m = self.app["GPIOManager"]()
+        self.assertEqual(m._script_queue, [("18", "relay.py", [])])
+        self.assertFalse(os.path.exists("script-timeout.json"))     # a note from another day is dropped
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import time as _time
 time = _time.time
 sleep = _time.sleep
 localtime = _time.localtime
+gmtime = _time.gmtime
 
 def sleep_ms(ms):
     _time.sleep(ms / 1000.0)
